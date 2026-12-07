@@ -2901,6 +2901,23 @@ void my_ok(THD *thd, ulonglong affected_rows, ulonglong id,
   thd->get_stmt_da()->set_ok_status(affected_rows, id, message);
 }
 
+/**
+  Lock time of the statement currently being executed, in microseconds.
+
+  Same value the slow query log reports as Lock_time: the time between the
+  start of the statement and the moment the server acquired all the metadata
+  locks it needed. Exported as a C symbol for plugins (the audit_log plugin
+  logs it for every statement) that cannot include sql_class.h.
+*/
+extern "C" unsigned long long thd_get_lock_time_us(THD *thd) {
+  if (thd == nullptr || thd->start_utime == 0 ||
+      thd->utime_after_lock < thd->start_utime)
+    return 0;
+
+  return static_cast<unsigned long long>(thd->utime_after_lock -
+                                         thd->start_utime);
+}
+
 void my_eof(THD *thd) {
   thd->set_row_count_func(-1);
   thd->get_stmt_da()->set_eof_status(thd);

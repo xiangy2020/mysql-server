@@ -1774,6 +1774,22 @@ trx_t *&thd_to_trx(THD *thd) {
   return (innodb_session->m_trx);
 }
 
+/** Return the current InnoDB transaction id of a MySQL thread.
+
+Used by plugins (currently the audit_log plugin) that need the transaction id
+but must not depend on InnoDB internals. Exported as a C symbol so that a
+plugin built against the server header can resolve it at load time.
+
+@param[in]  thd   MySQL thread handler, may be nullptr.
+@return transaction id, or 0 when the thread has no InnoDB transaction yet. */
+extern "C" unsigned long long thd_get_innodb_trx_id(THD *thd) {
+  if (thd == nullptr) return 0;
+
+  trx_t *trx = thd_to_trx(thd);
+
+  return trx == nullptr ? 0 : static_cast<unsigned long long>(trx->id);
+}
+
 /** Return the number of read threads for this session.
 @param[in]      thd       Session instance, or nullptr to query the global
                           innodb_parallel_read_threads value. */
