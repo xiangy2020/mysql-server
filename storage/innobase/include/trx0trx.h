@@ -596,6 +596,19 @@ struct trx_lock_t {
   containing the trx->lock.wait_lock. */
   std::atomic<trx_t *> blocking_trx;
 
+  /** The transaction which blocked the currently running statement for the
+  longest time, and how long that wait took in microseconds. blocking_trx
+  cannot be used for this: it is cleared as soon as the wait ends, while the
+  audit plugin only looks at the statement after it has finished. Reset at the
+  start of every statement by the audit plugin. */
+  trx_id_t audit_blocker_trx_id;
+  uint64_t audit_lock_wait_us;
+
+  /** Blocker of the wait currently in progress. Moved to
+  audit_blocker_trx_id by lock_wait_suspend_thread() if this wait turns out to
+  be the longest one of the statement. */
+  trx_id_t audit_pending_blocker;
+
   /** The lock request of this transaction is waiting for.
   It might be NULL if the transaction is not currently waiting, or if the lock
   was temporarily removed during B-tree reorganization and will be recreated in

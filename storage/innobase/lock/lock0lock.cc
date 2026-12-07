@@ -1258,6 +1258,14 @@ static void lock_create_wait_for_edge(trx_t *waiter, trx_t *blocker) {
   lock_wait_request_check_for_cycles() once it insert the trx to a
   slot.*/
   waiter->lock.blocking_trx.store(blocker);
+
+  /*
+    Remember which transaction this statement is waiting for. How long the
+    wait lasts is only known when it ends, so park the blocker in the pending
+    slot; lock_wait_suspend_thread() decides whether this wait is the longest
+    one of the statement and moves it to the audit result.
+  */
+  if (blocker->id != 0) waiter->lock.audit_pending_blocker = blocker->id;
 }
 
 /**

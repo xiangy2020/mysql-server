@@ -339,6 +339,18 @@ void lock_wait_suspend_thread(que_thr_t *thr) /*!< in: query thread associated
     /* Record the lock wait time for this thread */
     thd_set_lock_wait_time(trx->mysql_thd, diff_time);
 
+    /*
+      Keep the longest wait of the statement together with the transaction
+      that caused it, for the audit plugin. trx->lock.blocking_trx has already
+      been cleared by the thread that granted the lock, which is why the
+      blocker was saved when the wait started.
+    */
+    if (trx->lock.audit_pending_blocker != 0 &&
+        diff_time > trx->lock.audit_lock_wait_us) {
+      trx->lock.audit_blocker_trx_id = trx->lock.audit_pending_blocker;
+      trx->lock.audit_lock_wait_us = diff_time;
+    }
+
     DBUG_EXECUTE_IF("lock_instrument_slow_query_log", os_thread_sleep(1000););
   }
 

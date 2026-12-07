@@ -466,6 +466,10 @@ static trx_t *trx_create_low() {
   the trx was forced to rollback before it's reused.*/
   trx->state = TRX_STATE_NOT_STARTED;
 
+  trx->lock.audit_blocker_trx_id = 0;
+  trx->lock.audit_lock_wait_us = 0;
+  trx->lock.audit_pending_blocker = 0;
+
   heap = mem_heap_create(sizeof(ib_vector_t) + sizeof(void *) * 8);
 
   alloc = ib_heap_allocator_create(heap);

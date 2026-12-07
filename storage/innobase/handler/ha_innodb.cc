@@ -1790,6 +1790,62 @@ extern "C" unsigned long long thd_get_innodb_trx_id(THD *thd) {
   return trx == nullptr ? 0 : static_cast<unsigned long long>(trx->id);
 }
 
+/** Return the InnoDB transaction which first blocked the running statement.
+
+Companion of thd_get_innodb_trx_id() for the audit plugin: it reports the
+immediate blocker ("first hop" of the wait chain) recorded by InnoDB when the
+statement started waiting for a lock.
+
+@param[in]  thd   MySQL thread handler, may be nullptr.
+@return blocking transaction id, or 0 when the statement did not wait. */
+extern "C" unsigned long long thd_get_innodb_lock_blocker(THD *thd) {
+  innodb_session_t *session;
+
+  if (thd == nullptr) return 0;
+
+  /* Do not call thd_to_innodb_session(): it allocates a session object, and
+     this is called for statements which never touch InnoDB. */
+  session = *(innodb_session_t **)thd_ha_data(thd, innodb_hton_ptr);
+
+  if (session == nullptr || session->m_trx == nullptr) return 0;
+
+  return static_cast<unsigned long long>(session->m_trx->lock.audit_blocker_trx_id);
+}
+
+/** Return how long the longest lock wait of the running statement took.
+
+@param[in]  thd   MySQL thread handler, may be nullptr.
+@return wait duration in microseconds, 0 when the statement did not wait. */
+extern "C" unsigned long long thd_get_innodb_lock_wait_us(THD *thd) {
+  innodb_session_t *session;
+
+  if (thd == nullptr) return 0;
+
+  session = *(innodb_session_t **)thd_ha_data(thd, innodb_hton_ptr);
+
+  if (session == nullptr || session->m_trx == nullptr) return 0;
+
+  return static_cast<unsigned long long>(session->m_trx->lock.audit_lock_wait_us);
+}
+
+/** Clear the recorded lock blocker and wait time, called by the audit plugin
+when a new statement starts.
+
+@param[in]  thd   MySQL thread handler, may be nullptr. */
+extern "C" void thd_reset_innodb_lock_blocker(THD *thd) {
+  innodb_session_t *session;
+
+  if (thd == nullptr) return;
+
+  session = *(innodb_session_t **)thd_ha_data(thd, innodb_hton_ptr);
+
+  if (session != nullptr && session->m_trx != nullptr) {
+    session->m_trx->lock.audit_blocker_trx_id = 0;
+    session->m_trx->lock.audit_lock_wait_us = 0;
+    session->m_trx->lock.audit_pending_blocker = 0;
+  }
+}
+
 /** Return the number of read threads for this session.
 @param[in]      thd       Session instance, or nullptr to query the global
                           innodb_parallel_read_threads value. */
