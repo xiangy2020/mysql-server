@@ -18,3 +18,10 @@ source_downloads
 
 # Configuration files for Visual Studio Code
 .vscode/
+
+# Local build trees
+/build/
+
+# Local test/debug output
+/jmeter.log
+/logs/
