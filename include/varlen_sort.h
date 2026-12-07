@@ -181,9 +181,24 @@ class varlen_iterator {
 
 namespace std {
 
-// Required for Iterator.
+/*
+  Required for Iterator.
+
+  varlen_iterator is a proxy iterator: operator*() returns a prvalue
+  varlen_element that refers to the underlying array, so
+  iterator_traits<>::reference must be varlen_element, not varlen_element&.
+  libc++ (17+) enforces this with a static_assert in __iter_move /
+  __validate_iter_reference; inheriting from iterator_traits<varlen_element *>
+  made reference a varlen_element& and broke every std algorithm on it.
+*/
 template <>
-struct iterator_traits<varlen_iterator> : iterator_traits<varlen_element *> {};
+struct iterator_traits<varlen_iterator> {
+  using difference_type = ptrdiff_t;
+  using value_type = varlen_element;
+  using pointer = void;
+  using reference = varlen_element;
+  using iterator_category = random_access_iterator_tag;
+};
 
 }  // namespace std
 
