@@ -64,6 +64,10 @@ struct audit_log_query_timing {
 /* Statement metrics, consumed by the JSON record writer. Times in microseconds. */
 struct audit_log_query_stats {
   unsigned long long trx_id;
+  /* Transaction that blocked the statement for the longest time, and how long
+  that wait took. Both are zeroed when below lock_wait_threshold_sec. */
+  unsigned long long lock_blocker_trx_id;
+  unsigned long long lock_wait_us;
   unsigned long long exec_time_us;
   unsigned long long cpu_time_us;
   unsigned long long io_time_us;
@@ -84,6 +88,9 @@ static ulonglong audit_log_buffer_size = 1048576;
 static ulonglong audit_log_rotate_on_size = 0;
 static ulonglong audit_log_rotations = 0;
 static bool audit_log_flush = false;
+/* Only report the lock blocker when the longest wait reached this many
+   seconds. 0 disables the filter. */
+static double audit_log_lock_wait_threshold_sec = 0.0;
 static ulong audit_log_format = audit_log_format_t::OLD;
 static ulong audit_log_handler = audit_log_handler_t::HANDLER_FILE;
 static char *audit_log_syslog_ident;
@@ -529,6 +536,8 @@ static char *audit_log_general_record(char *buf, size_t buflen,
       "\"ip\":\"%s\","
       "\"db\":\"%s\","
       "\"trx_id\":%llu,"
+      "\"lock_blocker_trx_id\":%llu,"
+      "\"lock_wait_us\":%llu,"
       "\"exec_time_us\":%llu,"
       "\"cpu_time_us\":%llu,"
       "\"io_time_us\":%llu,"
@@ -585,6 +594,8 @@ static char *audit_log_general_record(char *buf, size_t buflen,
                      20 +  /* general_thread_id */
                      20 +  /* status */
                      20 +  /* trx_id */
+                     20 +  /* lock_blocker_trx_id */
+                     20 +  /* lock_wait_us */
                      5 * 20 + /* timings */
                      MAX_RECORD_ID_SIZE + MAX_TIMESTAMP_SIZE;
   if (buflen_estimated > buflen) {
@@ -598,7 +609,8 @@ static char *audit_log_general_record(char *buf, size_t buflen,
         make_record_id(id_str, sizeof(id_str)),
         make_timestamp(timestamp, sizeof(timestamp), t),
         event.general_sql_command.str, event.general_thread_id, status, query,
-        user, host, external_user, ip, db, stats.trx_id, stats.exec_time_us,
+        user, host, external_user, ip, db, stats.trx_id,
+        stats.lock_blocker_trx_id, stats.lock_wait_us, stats.exec_time_us,
         stats.cpu_time_us, stats.io_time_us, stats.lock_time_us);
   } else {
     *outlen = snprintf(endptr, endbuf - endptr,
@@ -823,6 +835,9 @@ struct query_stack {
 class THD;
 extern "C" unsigned long long thd_get_lock_time_us(THD *thd);
 extern "C" unsigned long long thd_get_innodb_trx_id(THD *thd);
+extern "C" unsigned long long thd_get_innodb_lock_blocker(THD *thd);
+extern "C" unsigned long long thd_get_innodb_lock_wait_us(THD *thd);
+extern "C" void thd_reset_innodb_lock_blocker(THD *thd);
 
 /*
  Struct to store various THD specific data
@@ -853,6 +868,9 @@ struct audit_log_thd_local {
     transaction is already gone by the time MYSQL_AUDIT_GENERAL_STATUS fires.
   */
   unsigned long long pending_trx_id;
+  /* Immediate blocker of the current statement, captured before the commit. */
+  unsigned long long pending_blocker_trx_id;
+  unsigned long long pending_lock_wait_us;
 };
 
 /*
@@ -1066,6 +1084,8 @@ static void audit_log_query_timing_start(audit_log_thd_local *local) {
   timing->start_ns = audit_log_wall_ns();
   timing->start_cpu_ns = audit_log_cpu_ns();
   local->pending_trx_id = 0;
+  local->pending_blocker_trx_id = 0;
+  local->pending_lock_wait_us = 0;
 }
 
 /*
@@ -1117,6 +1137,22 @@ static void audit_log_query_timing_finish(MYSQL_THD thd,
       on MYSQL_AUDIT_QUERY_STATUS_END, which runs before the commit.
     */
     if (stats->trx_id == 0) stats->trx_id = local->pending_trx_id;
+  }
+
+  stats->lock_blocker_trx_id = local->pending_blocker_trx_id;
+  stats->lock_wait_us = local->pending_lock_wait_us;
+
+  /*
+    Optionally hide short waits. Only the blocker fields are filtered: the
+    total lock time is still reported, because it also covers MDL waits and
+    because its meaning should not change with a threshold.
+  */
+  if (audit_log_lock_wait_threshold_sec > 0.0 &&
+      stats->lock_wait_us < static_cast<unsigned long long>(
+                                audit_log_lock_wait_threshold_sec * 1000000.0 +
+                                0.5)) {
+    stats->lock_blocker_trx_id = 0;
+    stats->lock_wait_us = 0;
   }
 
   stats->valid = true;
@@ -1304,12 +1340,26 @@ static bool audit_log_update_thd_local(MYSQL_THD thd,
       still be associated with a transaction id, so remember it here and use it
       when the record itself is written on MYSQL_AUDIT_GENERAL_STATUS.
     */
-    if (event_query->event_subclass == MYSQL_AUDIT_QUERY_STATUS_END ||
-        event_query->event_subclass == MYSQL_AUDIT_QUERY_NESTED_STATUS_END) {
+    if (event_query->event_subclass == MYSQL_AUDIT_QUERY_START ||
+        event_query->event_subclass == MYSQL_AUDIT_QUERY_NESTED_START) {
+      thd_reset_innodb_lock_blocker(static_cast<THD *>(thd));
+      local->pending_blocker_trx_id = 0;
+    } else if (event_query->event_subclass == MYSQL_AUDIT_QUERY_STATUS_END ||
+               event_query->event_subclass ==
+                   MYSQL_AUDIT_QUERY_NESTED_STATUS_END) {
       unsigned long long trx_id =
           thd_get_innodb_trx_id(static_cast<THD *>(thd));
 
       if (trx_id != 0) local->pending_trx_id = trx_id;
+
+      /*
+        Read the blocker before the server commits: for autocommit statements
+        the InnoDB transaction object is gone right after that.
+      */
+      local->pending_blocker_trx_id =
+          thd_get_innodb_lock_blocker(static_cast<THD *>(thd));
+      local->pending_lock_wait_us =
+          thd_get_innodb_lock_wait_us(static_cast<THD *>(thd));
     }
   }
   return true;
@@ -1506,6 +1556,15 @@ static void audit_log_flush_update(MYSQL_THD thd MY_ATTRIBUTE((unused)),
 static MYSQL_SYSVAR_BOOL(flush, audit_log_flush, PLUGIN_VAR_OPCMDARG,
                          "Flush the log file.", nullptr, audit_log_flush_update,
                          false);
+
+static MYSQL_SYSVAR_DOUBLE(
+    lock_wait_threshold_sec, audit_log_lock_wait_threshold_sec,
+    PLUGIN_VAR_RQCMDARG,
+    "Only report the blocking transaction in lock_blocker_trx_id and "
+    "lock_wait_us when the longest InnoDB lock wait of the statement reached "
+    "this many seconds. 0 disables the filter. The MDL part of lock_time_us "
+    "is never filtered.",
+    nullptr, nullptr, 0.0, 0.0, 3600.0, 0.001);
 
 static MYSQL_SYSVAR_STR(
     syslog_ident, audit_log_syslog_ident,
@@ -1812,6 +1871,7 @@ static SYS_VAR *audit_log_system_variables[] = {MYSQL_SYSVAR(file),
                                                 MYSQL_SYSVAR(rotate_on_size),
                                                 MYSQL_SYSVAR(rotations),
                                                 MYSQL_SYSVAR(flush),
+                                                MYSQL_SYSVAR(lock_wait_threshold_sec),
                                                 MYSQL_SYSVAR(handler),
                                                 MYSQL_SYSVAR(syslog_ident),
                                                 MYSQL_SYSVAR(syslog_priority),
