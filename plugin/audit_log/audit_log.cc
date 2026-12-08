@@ -86,6 +86,9 @@ struct audit_log_query_stats {
   unsigned long long rows_read;
   unsigned long long rows_changed;
   unsigned long long bytes_sent;
+  /* Time between the end of execution and the record being written: the
+     implicit commit of an autocommit statement plus the tail work. */
+  unsigned long long commit_us;
   unsigned long long exec_time_us;
   unsigned long long cpu_time_us;
   unsigned long long io_time_us;
@@ -719,7 +722,8 @@ static char *audit_log_general_record(char *buf, size_t buflen,
       "\"exec_time_us\":%llu,"
       "\"cpu_time_us\":%llu,"
       "\"io_time_us\":%llu,"
-      "\"lock_time_us\":%llu}}\n";
+      "\"lock_time_us\":%llu,"
+      "\"commit_us\":%llu}}\n";
 
   query_length =
       my_charset_utf8mb4_general_ci.mbmaxlen * event.general_query.length;
@@ -810,6 +814,7 @@ static char *audit_log_general_record(char *buf, size_t buflen,
                      20 +  /* query_hash literal */
                      3 * 20 + /* row counters */
                      20 +  /* bytes_sent */
+                     20 +  /* commit_us */
                      5 * 20 + /* timings */
                      MAX_RECORD_ID_SIZE + MAX_TIMESTAMP_SIZE;
   if (buflen_estimated > buflen) {
@@ -828,7 +833,8 @@ static char *audit_log_general_record(char *buf, size_t buflen,
         stats.rows_sent, stats.bytes_sent, stats.rows_read, stats.rows_changed,
         stats.trx_id,
         stats.lock_blocker_trx_id, stats.lock_wait_us, stats.exec_time_us,
-        stats.cpu_time_us, stats.io_time_us, stats.lock_time_us);
+        stats.cpu_time_us, stats.io_time_us, stats.lock_time_us,
+        stats.commit_us);
   } else {
     *outlen = snprintf(endptr, endbuf - endptr,
                        format_string[static_cast<int>(audit_log_format)], name,
@@ -1114,6 +1120,8 @@ struct audit_log_thd_local {
   unsigned long long pending_rows_changed;
   unsigned long long pending_rows_sent;
   unsigned long long pending_bytes_sent;
+  /* CLOCK_MONOTONIC when MYSQL_AUDIT_QUERY_STATUS_END was seen. */
+  unsigned long long query_end_ns;
 
   /* Statement digest, identifies the same statement across literal values. */
   char pending_digest[AUDIT_LOG_DIGEST_HEX_LEN];
@@ -1434,6 +1442,17 @@ static void audit_log_query_timing_finish(MYSQL_THD thd,
   if (stats->exec_time_us > busy_us)
     stats->io_time_us = stats->exec_time_us - busy_us;
 
+  /*
+    Time between the end of execution and this callback. For an autocommit
+    statement the server commits in between (sql/sql_parse.cc runs
+    trans_commit_stmt() right after emitting MYSQL_AUDIT_QUERY_STATUS_END and
+    before MYSQL_AUDIT_GENERAL_STATUS), so this is where a slow commit shows
+    up. A statement that is not committing only pays for the tail of the
+    command here.
+  */
+  if (local->query_end_ns != 0 && end_ns > local->query_end_ns)
+    stats->commit_us = (end_ns - local->query_end_ns) / 1000;
+
   if (thd_ptr != nullptr) {
     stats->trx_id = thd_get_innodb_trx_id(thd_ptr);
 
@@ -1670,6 +1689,7 @@ static bool audit_log_update_thd_local(MYSQL_THD thd,
       local->pending_rows_changed = 0;
       local->pending_rows_sent = 0;
       local->pending_bytes_sent = 0;
+      local->query_end_ns = 0;
       local->pending_digest[0] = 0;
       local->pending_digest_text[0] = 0;
     } else if (event_query->event_subclass == MYSQL_AUDIT_QUERY_STATUS_END ||
@@ -1696,6 +1716,10 @@ static bool audit_log_update_thd_local(MYSQL_THD thd,
       thd_collect_audit_stmt_stats(
           static_cast<THD *>(thd), &local->pending_rows_read,
           &local->pending_rows_changed, &local->pending_rows_sent);
+
+      /* Execution is over; what happens between here and the record being
+         written is the implicit commit and the tail of the statement. */
+      local->query_end_ns = audit_log_wall_ns();
 
       thd_get_audit_digest(static_cast<THD *>(thd), local->pending_digest,
                            sizeof(local->pending_digest),
