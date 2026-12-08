@@ -64,6 +64,10 @@ static const unsigned int AUDIT_LOG_STAGE_SLOTS = 16;
 /* Maximum size of the rendered "stage=us;stage=us" string. */
 static const size_t AUDIT_LOG_MAX_STAGE_TIMES_LEN = 512;
 
+/* Hex digest of the statement (2 * DIGEST_HASH_SIZE + 1) and its text. */
+static const size_t AUDIT_LOG_DIGEST_HEX_LEN = 65;
+static const size_t AUDIT_LOG_MAX_DIGEST_TEXT_LEN = 257;
+
 /* Statement start markers, captured on MYSQL_AUDIT_GENERAL_LOG. */
 struct audit_log_query_timing {
   unsigned long long start_ns;      /* CLOCK_MONOTONIC, nanoseconds */
@@ -584,10 +588,13 @@ static char *audit_log_general_record(char *buf, size_t buflen,
                                       const char *default_db,
                                       const audit_log_query_stats &stats,
                                       const char *stage_times,
+                                      const char *digest,
+                                      const char *digest_text,
                                       size_t *outlen) noexcept {
   char id_str[MAX_RECORD_ID_SIZE];
   char timestamp[MAX_TIMESTAMP_SIZE];
-  char *query, *user, *host, *external_user, *ip, *db, *tags, *stages;
+  char *query, *user, *host, *external_user, *ip, *db, *tags, *stages, *dig,
+      *dig_text;
   char tags_raw[AUDIT_LOG_MAX_TAGS_LEN];
   size_t tags_len;
   char *endptr = buf, *endbuf = buf + buflen;
@@ -655,6 +662,8 @@ static char *audit_log_general_record(char *buf, size_t buflen,
       "\"connection_id\":\"%lu\","
       "\"status\":%d,"
       "\"sqltext\":\"%s\","
+      "\"digest\":\"%s\","
+      "\"digest_text\":\"%s\","
       "\"user\":\"%s\","
       "\"host\":\"%s\","
       "\"os_user\":\"%s\","
@@ -727,6 +736,13 @@ static char *audit_log_general_record(char *buf, size_t buflen,
                          stage_times == nullptr ? 0 : strlen(stage_times),
                          endptr, endbuf - endptr, &endptr, &full_outlen);
 
+  dig = escape_string(digest == nullptr ? "" : digest,
+                      digest == nullptr ? 0 : strlen(digest), endptr,
+                      endbuf - endptr, &endptr, &full_outlen);
+  dig_text = escape_string(digest_text == nullptr ? "" : digest_text,
+                           digest_text == nullptr ? 0 : strlen(digest_text),
+                           endptr, endbuf - endptr, &endptr, &full_outlen);
+
   buflen_estimated = full_outlen +
                      strlen(format_string[static_cast<int>(audit_log_format)]) +
                      strlen(json_timing_format) + strlen(name) +
@@ -738,6 +754,8 @@ static char *audit_log_general_record(char *buf, size_t buflen,
                      20 +  /* lock_wait_us */
                      20 +  /* business_tags literal */
                      20 +  /* stage_times literal */
+                     20 +  /* digest literal */
+                     20 +  /* digest_text literal */
                      3 * 20 + /* row counters */
                      5 * 20 + /* timings */
                      MAX_RECORD_ID_SIZE + MAX_TIMESTAMP_SIZE;
@@ -752,8 +770,8 @@ static char *audit_log_general_record(char *buf, size_t buflen,
         make_record_id(id_str, sizeof(id_str)),
         make_timestamp(timestamp, sizeof(timestamp), t),
         event.general_sql_command.str, event.general_thread_id, status, query,
-        user, host, external_user, ip, db, tags, stages, stats.rows_sent,
-        stats.rows_read, stats.rows_changed, stats.trx_id,
+        dig, dig_text, user, host, external_user, ip, db, tags, stages,
+        stats.rows_sent, stats.rows_read, stats.rows_changed, stats.trx_id,
         stats.lock_blocker_trx_id, stats.lock_wait_us, stats.exec_time_us,
         stats.cpu_time_us, stats.io_time_us, stats.lock_time_us);
   } else {
@@ -988,6 +1006,9 @@ extern "C" unsigned int thd_collect_audit_stages(THD *thd, const char **names,
                                                  unsigned long long *us,
                                                  unsigned int max);
 extern "C" void thd_reset_audit_rows(THD *thd);
+extern "C" bool thd_get_audit_digest(THD *thd, char *hash_out,
+                                     size_t hash_out_len, char *text_out,
+                                     size_t text_out_len);
 extern "C" void thd_collect_audit_rows(THD *thd, unsigned long long *rows_read,
                                        unsigned long long *rows_changed,
                                        unsigned long long *rows_sent);
@@ -1036,6 +1057,10 @@ struct audit_log_thd_local {
   unsigned long long pending_rows_read;
   unsigned long long pending_rows_changed;
   unsigned long long pending_rows_sent;
+
+  /* Statement digest, identifies the same statement across literal values. */
+  char pending_digest[AUDIT_LOG_DIGEST_HEX_LEN];
+  char pending_digest_text[AUDIT_LOG_MAX_DIGEST_TEXT_LEN];
 };
 
 /*
@@ -1580,6 +1605,8 @@ static bool audit_log_update_thd_local(MYSQL_THD thd,
       local->pending_rows_read = 0;
       local->pending_rows_changed = 0;
       local->pending_rows_sent = 0;
+      local->pending_digest[0] = 0;
+      local->pending_digest_text[0] = 0;
     } else if (event_query->event_subclass == MYSQL_AUDIT_QUERY_STATUS_END ||
                event_query->event_subclass ==
                    MYSQL_AUDIT_QUERY_NESTED_STATUS_END) {
@@ -1604,6 +1631,11 @@ static bool audit_log_update_thd_local(MYSQL_THD thd,
       thd_collect_audit_rows(static_cast<THD *>(thd), &local->pending_rows_read,
                              &local->pending_rows_changed,
                              &local->pending_rows_sent);
+
+      thd_get_audit_digest(static_cast<THD *>(thd), local->pending_digest,
+                           sizeof(local->pending_digest),
+                           local->pending_digest_text,
+                           sizeof(local->pending_digest_text));
     }
   }
   return true;
@@ -1641,14 +1673,16 @@ static int audit_log_notify(MYSQL_THD thd, mysql_event_class_t event_class,
         log_rec = audit_log_general_record(
             log_rec, buflen, event_general->general_command.str,
             event_general->general_time, event_general->general_error_code,
-            *event_general, local->db, local->stats, local->stage_times, &len);
+            *event_general, local->db, local->stats, local->stage_times,
+            local->pending_digest, local->pending_digest_text, &len);
         if (len > buflen) {
           buflen = len + 1024;
           log_rec = audit_log_general_record(
               get_record_buffer(thd, buflen), buflen,
               event_general->general_command.str, event_general->general_time,
               event_general->general_error_code, *event_general, local->db,
-              local->stats, local->stage_times, &len);
+              local->stats, local->stage_times, local->pending_digest,
+              local->pending_digest_text, &len);
           DBUG_ASSERT(log_rec);
         }
         if (log_rec) audit_log_write(log_rec, len);
