@@ -2309,4 +2309,31 @@ const char *fil_get_page_type_str(page_type_t type) noexcept
 bool fil_is_page_type_valid(page_type_t type) noexcept
     MY_ATTRIBUTE((warn_unused_result));
 
+/** Turn the physical read accounting done for the audit plugin on or off.
+@param[in]  enabled  whether reads should be accounted */
+void fil_audit_disk_io_set_enabled(bool enabled);
+
+/** Whether physical reads are being accounted. */
+bool fil_audit_disk_io_is_enabled();
+
+/** Reset the physical read counters of the calling thread, called by the audit
+plugin when a statement starts. */
+void fil_audit_disk_io_reset();
+
+/** Account one read request issued by the calling thread.
+@param[in]  read_us  time the request took when it was synchronous, 0 when it
+                     was asynchronous and will be completed by another thread */
+void fil_audit_disk_io_add_read(unsigned long long read_us);
+
+/** Account time the calling thread spent waiting for a read request to
+complete, whoever issued it. */
+void fil_audit_disk_io_add_wait(unsigned long long wait_us);
+
+/** Physical reads issued by the calling thread since the last reset.
+@param[out]  reads    number of read requests, may be nullptr
+@param[out]  read_us  time the thread was blocked on those reads in
+                      microseconds, may be nullptr */
+void fil_audit_disk_io_collect(unsigned long long *reads,
+                               unsigned long long *read_us);
+
 #endif /* fil0fil_h */

@@ -8238,6 +8238,45 @@ void fil_aio_wait(ulint segment) {
 }
 #endif /* !UNIV_HOTBACKUP */
 
+/*
+Physical reads issued by the calling thread, reported in the audit log. The
+counters are per statement: the audit plugin resets them when a statement
+starts and reads them when it ends. They are thread local rather than kept in
+the server thread object because the IO layer does not have a THD at hand.
+*/
+static thread_local unsigned long long fil_audit_disk_reads = 0;
+static thread_local unsigned long long fil_audit_disk_read_us = 0;
+
+/* Read once per IO, so a plain bool is enough. Off until a plugin asks for
+the numbers, so a server without the audit plugin does not pay for them. */
+static bool fil_audit_disk_io_enabled = false;
+
+bool fil_audit_disk_io_is_enabled() { return fil_audit_disk_io_enabled; }
+
+void fil_audit_disk_io_set_enabled(bool enabled) {
+  fil_audit_disk_io_enabled = enabled;
+}
+
+void fil_audit_disk_io_reset() {
+  fil_audit_disk_reads = 0;
+  fil_audit_disk_read_us = 0;
+}
+
+void fil_audit_disk_io_add_read(unsigned long long read_us) {
+  ++fil_audit_disk_reads;
+  fil_audit_disk_read_us += read_us;
+}
+
+void fil_audit_disk_io_add_wait(unsigned long long wait_us) {
+  fil_audit_disk_read_us += wait_us;
+}
+
+void fil_audit_disk_io_collect(unsigned long long *reads,
+                               unsigned long long *read_us) {
+  if (reads != nullptr) *reads = fil_audit_disk_reads;
+  if (read_us != nullptr) *read_us = fil_audit_disk_read_us;
+}
+
 /** Read or write data from a file.
 @param[in]	type		IO context
 @param[in]	sync		If true then do synchronous IO
@@ -8260,8 +8299,30 @@ dberr_t fil_io(const IORequest &type, bool sync, const page_id_t &page_id,
                void *buf, void *message) {
   auto shard = fil_system->shard_by_id(page_id.space());
 
-  return shard->do_io(type, sync, page_id, page_size, byte_offset, len, buf,
-                      message);
+  /*
+  Every read request is one page read from disk, whether it is issued as
+  synchronous or asynchronous IO. Only the synchronous one is waited for by
+  the issuing thread, so only that one can be timed here; the waiting for an
+  asynchronous request is accounted in buf_wait_for_read().
+  */
+  if (!fil_audit_disk_io_enabled || !type.is_read())
+    return shard->do_io(type, sync, page_id, page_size, byte_offset, len, buf,
+                        message);
+
+  if (!sync) {
+    fil_audit_disk_io_add_read(0);
+    return shard->do_io(type, sync, page_id, page_size, byte_offset, len, buf,
+                        message);
+  }
+
+  ib::Timer timer;
+  const dberr_t err = shard->do_io(type, sync, page_id, page_size, byte_offset,
+                                   len, buf, message);
+
+  fil_audit_disk_io_add_read(
+      static_cast<unsigned long long>(timer.elapsed<std::chrono::microseconds>()));
+
+  return err;
 }
 
 /** If the tablespace is on the unflushed list and there are no pending

@@ -3372,6 +3372,11 @@ static bool buf_debug_execute_is_force_flush() {
 /** Wait for the block to be read in.
 @param[in]	block	The block to check */
 static void buf_wait_for_read(buf_block_t *block) {
+  /* A page that is already in the buffer pool does not enter the loop, so the
+  audit timing below costs nothing for the common case. */
+  std::chrono::steady_clock::time_point start;
+  bool timed = false;
+
   /* Note:
   This unlocked read of IO fix is safe as we have the block buf-fixed. The page
   can only transition away from the IO_READ state, and once this is done, it
@@ -3381,11 +3386,28 @@ static void buf_wait_for_read(buf_block_t *block) {
   result in a memory barrier, which causes compiler to be
   unable to do so.*/
   while (buf_block_get_io_fix_unlocked(block) == BUF_IO_READ) {
+    if (!timed && fil_audit_disk_io_is_enabled()) {
+      start = std::chrono::steady_clock::now();
+      timed = true;
+    }
+
     /* Page is X-latched on block->lock until the read is completed.
     Let's just wait for S-lock on block->lock, it will be granted as soon as the
     read completes. */
     rw_lock_s_lock(&block->lock);
     rw_lock_s_unlock(&block->lock);
+  }
+
+  /*
+  Waiting here means waiting for a page that another thread is reading, usually
+  one this thread requested ahead of time. That wait is the disk time the
+  statement actually paid, so the audit log reports it with the read itself.
+  */
+  if (timed) {
+    fil_audit_disk_io_add_wait(static_cast<unsigned long long>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start)
+            .count()));
   }
 }
 

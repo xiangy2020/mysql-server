@@ -1846,6 +1846,43 @@ extern "C" void thd_reset_innodb_lock_blocker(THD *thd) {
   }
 }
 
+/** Reset the physical read counters of the calling thread, called by the audit
+plugin when a statement starts.
+
+@param[in]  thd   MySQL thread handler, may be nullptr. */
+extern "C" void thd_reset_innodb_disk_io(THD *thd) {
+  if (thd == nullptr) return;
+
+  fil_audit_disk_io_reset();
+}
+
+/** Report the physical reads the statement issued, and how long they took.
+
+These are page reads that actually reached the file system: a page served from
+the buffer pool is not counted. The time is the time the statement was blocked
+on those reads, so a read that is issued ahead of time and found complete when
+it is needed contributes to the count but not to the time.
+
+@param[in]  thd       MySQL thread handler, may be nullptr.
+@param[out] reads     number of read requests, 0 when nullptr
+@param[out] read_us   time spent in those reads in microseconds, 0 when
+                      nullptr */
+extern "C" void thd_collect_innodb_disk_io(THD *thd,
+                                           unsigned long long *reads,
+                                           unsigned long long *read_us) {
+  if (thd == nullptr) return;
+
+  fil_audit_disk_io_collect(reads, read_us);
+}
+
+/** Turn physical read accounting on or off, called by the audit plugin when
+audit_log_innodb_disk_io changes.
+
+@param[in]  enabled  whether the audit log wants the read timings */
+extern "C" void innodb_set_audit_disk_io(bool enabled) {
+  fil_audit_disk_io_set_enabled(enabled);
+}
+
 /** Return the number of read threads for this session.
 @param[in]      thd       Session instance, or nullptr to query the global
                           innodb_parallel_read_threads value. */
