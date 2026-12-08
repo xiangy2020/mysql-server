@@ -55,6 +55,9 @@ enum audit_log_handler_t { HANDLER_FILE, HANDLER_SYSLOG };
 /* Maximum nesting depth of statements tracked for timing (CALL, triggers). */
 static const size_t AUDIT_LOG_MAX_QUERY_DEPTH = 8;
 
+/* Maximum size of the normalized "key=value,key=value" business tag string. */
+static const size_t AUDIT_LOG_MAX_TAGS_LEN = 256;
+
 /* Statement start markers, captured on MYSQL_AUDIT_GENERAL_LOG. */
 struct audit_log_query_timing {
   unsigned long long start_ns;      /* CLOCK_MONOTONIC, nanoseconds */
@@ -456,6 +459,111 @@ static char *audit_log_audit_record(char *buf, size_t buflen, const char *name,
   return buf;
 }
 
+/*
+  Business tags supplied by the application as a comment at the very beginning
+  of the statement:
+
+    /* audit:tenant=123,biz=order * / SELECT ...
+
+  Only a comment that opens the statement and starts with "audit:" is looked
+  at, so optimizer hints (start with /*+) and version comments (start with
+  /*!) are never taken for tags, and a comment in the middle of a statement is
+  ignored.
+
+  The comment body is normalized to "key=value,key=value": items without '='
+  or with an empty key are dropped, surrounding whitespace is trimmed, and the
+  result is truncated to out_len - 1 characters.
+
+  @return length of the normalized string (out is always NUL terminated).
+*/
+static size_t audit_log_parse_business_tags(const char *query, size_t query_len,
+                                            char *out, size_t out_len) {
+  const char *p, *end, *comment_end = nullptr, *body;
+  static const char prefix[] = "audit:";
+  const size_t prefix_len = sizeof(prefix) - 1;
+  size_t written = 0;
+
+  if (out == nullptr || out_len == 0) return 0;
+
+  out[0] = 0;
+  if (query == nullptr || query_len == 0) return 0;
+
+  p = query;
+  end = query + query_len;
+
+  /* Skip whitespace in front of the statement. */
+  while (p < end &&
+         (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'))
+    ++p;
+
+  if ((size_t)(end - p) < 3 || p[0] != '/' || p[1] != '*') return 0;
+  p += 2;
+
+  while (p < end && (*p == ' ' || *p == '\t')) ++p;
+
+  if ((size_t)(end - p) < prefix_len) return 0;
+  if (strncasecmp(p, prefix, prefix_len) != 0) return 0;
+  p += prefix_len;
+
+  for (const char *q = p; q + 1 < end; ++q) {
+    if (q[0] == '*' && q[1] == '/') {
+      comment_end = q;
+      break;
+    }
+  }
+  if (comment_end == nullptr) return 0;
+
+  for (body = p; body < comment_end;) {
+    const char *item_end = body, *eq;
+    const char *key, *key_end, *val, *val_end;
+    size_t item_len;
+
+    while (item_end < comment_end && *item_end != ',') ++item_end;
+
+    for (eq = body; eq < item_end && *eq != '='; ++eq) {
+    }
+
+    if (eq < item_end) {
+      key = body;
+      key_end = eq;
+      val = eq + 1;
+      val_end = item_end;
+
+      while (key < key_end && (*key == ' ' || *key == '\t')) ++key;
+      while (key_end > key &&
+             (key_end[-1] == ' ' || key_end[-1] == '\t'))
+        --key_end;
+
+      while (val < val_end && (*val == ' ' || *val == '\t')) ++val;
+      while (val_end > val && (val_end[-1] == ' ' || val_end[-1] == '\t' ||
+                               val_end[-1] == '\n' || val_end[-1] == '\r'))
+        --val_end;
+
+      if (key < key_end) {
+        item_len = (size_t)(key_end - key) + 1 + (size_t)(val_end - val) +
+                   (written > 0 ? 1 : 0);
+
+        /* Stop instead of writing a half-parsed pair. */
+        if (written + item_len + 1 > out_len) break;
+
+        if (written > 0) out[written++] = ',';
+        memcpy(out + written, key, (size_t)(key_end - key));
+        written += (size_t)(key_end - key);
+        out[written++] = '=';
+        if (val_end > val) {
+          memcpy(out + written, val, (size_t)(val_end - val));
+          written += (size_t)(val_end - val);
+        }
+      }
+    }
+
+    body = item_end + 1;
+  }
+
+  out[written] = 0;
+  return written;
+}
+
 static char *audit_log_general_record(char *buf, size_t buflen,
                                       const char *name, time_t t, int status,
                                       const mysql_event_general &event,
@@ -464,7 +572,9 @@ static char *audit_log_general_record(char *buf, size_t buflen,
                                       size_t *outlen) noexcept {
   char id_str[MAX_RECORD_ID_SIZE];
   char timestamp[MAX_TIMESTAMP_SIZE];
-  char *query, *user, *host, *external_user, *ip, *db;
+  char *query, *user, *host, *external_user, *ip, *db, *tags;
+  char tags_raw[AUDIT_LOG_MAX_TAGS_LEN];
+  size_t tags_len;
   char *endptr = buf, *endbuf = buf + buflen;
   size_t full_outlen = 0, buflen_estimated;
   size_t query_length;
@@ -535,6 +645,7 @@ static char *audit_log_general_record(char *buf, size_t buflen,
       "\"os_user\":\"%s\","
       "\"ip\":\"%s\","
       "\"db\":\"%s\","
+      "\"business_tags\":\"%s\","
       "\"trx_id\":%llu,"
       "\"lock_blocker_trx_id\":%llu,"
       "\"lock_wait_us\":%llu,"
@@ -587,6 +698,12 @@ static char *audit_log_general_record(char *buf, size_t buflen,
   db = escape_string(default_db, strlen(default_db), endptr, endbuf - endptr,
                      &endptr, &full_outlen);
 
+  tags_len = audit_log_parse_business_tags(
+      event.general_query.str, event.general_query.length, tags_raw,
+      sizeof(tags_raw));
+  tags = escape_string(tags_raw, tags_len, endptr, endbuf - endptr, &endptr,
+                       &full_outlen);
+
   buflen_estimated = full_outlen +
                      strlen(format_string[static_cast<int>(audit_log_format)]) +
                      strlen(json_timing_format) + strlen(name) +
@@ -596,6 +713,7 @@ static char *audit_log_general_record(char *buf, size_t buflen,
                      20 +  /* trx_id */
                      20 +  /* lock_blocker_trx_id */
                      20 +  /* lock_wait_us */
+                     20 +  /* business_tags literal */
                      5 * 20 + /* timings */
                      MAX_RECORD_ID_SIZE + MAX_TIMESTAMP_SIZE;
   if (buflen_estimated > buflen) {
@@ -609,7 +727,7 @@ static char *audit_log_general_record(char *buf, size_t buflen,
         make_record_id(id_str, sizeof(id_str)),
         make_timestamp(timestamp, sizeof(timestamp), t),
         event.general_sql_command.str, event.general_thread_id, status, query,
-        user, host, external_user, ip, db, stats.trx_id,
+        user, host, external_user, ip, db, tags, stats.trx_id,
         stats.lock_blocker_trx_id, stats.lock_wait_us, stats.exec_time_us,
         stats.cpu_time_us, stats.io_time_us, stats.lock_time_us);
   } else {
