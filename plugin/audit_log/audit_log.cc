@@ -58,6 +58,12 @@ static const size_t AUDIT_LOG_MAX_QUERY_DEPTH = 8;
 /* Maximum size of the normalized "key=value,key=value" business tag string. */
 static const size_t AUDIT_LOG_MAX_TAGS_LEN = 256;
 
+/* Number of distinct stages tracked per statement, mirrors THD::AUDIT_STAGE_SLOTS. */
+static const unsigned int AUDIT_LOG_STAGE_SLOTS = 16;
+
+/* Maximum size of the rendered "stage=us;stage=us" string. */
+static const size_t AUDIT_LOG_MAX_STAGE_TIMES_LEN = 512;
+
 /* Statement start markers, captured on MYSQL_AUDIT_GENERAL_LOG. */
 struct audit_log_query_timing {
   unsigned long long start_ns;      /* CLOCK_MONOTONIC, nanoseconds */
@@ -94,6 +100,10 @@ static bool audit_log_flush = false;
 /* Only report the lock blocker when the longest wait reached this many
    seconds. 0 disables the filter. */
 static double audit_log_lock_wait_threshold_sec = 0.0;
+/* Whether per-statement stage timings are collected and logged. */
+static bool audit_log_stage_times = false;
+/* How many of the slowest stages to report. */
+static ulong audit_log_stage_times_count = 5;
 static ulong audit_log_format = audit_log_format_t::OLD;
 static ulong audit_log_handler = audit_log_handler_t::HANDLER_FILE;
 static char *audit_log_syslog_ident;
@@ -569,10 +579,11 @@ static char *audit_log_general_record(char *buf, size_t buflen,
                                       const mysql_event_general &event,
                                       const char *default_db,
                                       const audit_log_query_stats &stats,
+                                      const char *stage_times,
                                       size_t *outlen) noexcept {
   char id_str[MAX_RECORD_ID_SIZE];
   char timestamp[MAX_TIMESTAMP_SIZE];
-  char *query, *user, *host, *external_user, *ip, *db, *tags;
+  char *query, *user, *host, *external_user, *ip, *db, *tags, *stages;
   char tags_raw[AUDIT_LOG_MAX_TAGS_LEN];
   size_t tags_len;
   char *endptr = buf, *endbuf = buf + buflen;
@@ -646,6 +657,7 @@ static char *audit_log_general_record(char *buf, size_t buflen,
       "\"ip\":\"%s\","
       "\"db\":\"%s\","
       "\"business_tags\":\"%s\","
+      "\"stage_times\":\"%s\","
       "\"trx_id\":%llu,"
       "\"lock_blocker_trx_id\":%llu,"
       "\"lock_wait_us\":%llu,"
@@ -704,6 +716,10 @@ static char *audit_log_general_record(char *buf, size_t buflen,
   tags = escape_string(tags_raw, tags_len, endptr, endbuf - endptr, &endptr,
                        &full_outlen);
 
+  stages = escape_string(stage_times == nullptr ? "" : stage_times,
+                         stage_times == nullptr ? 0 : strlen(stage_times),
+                         endptr, endbuf - endptr, &endptr, &full_outlen);
+
   buflen_estimated = full_outlen +
                      strlen(format_string[static_cast<int>(audit_log_format)]) +
                      strlen(json_timing_format) + strlen(name) +
@@ -714,6 +730,7 @@ static char *audit_log_general_record(char *buf, size_t buflen,
                      20 +  /* lock_blocker_trx_id */
                      20 +  /* lock_wait_us */
                      20 +  /* business_tags literal */
+                     20 +  /* stage_times literal */
                      5 * 20 + /* timings */
                      MAX_RECORD_ID_SIZE + MAX_TIMESTAMP_SIZE;
   if (buflen_estimated > buflen) {
@@ -727,7 +744,7 @@ static char *audit_log_general_record(char *buf, size_t buflen,
         make_record_id(id_str, sizeof(id_str)),
         make_timestamp(timestamp, sizeof(timestamp), t),
         event.general_sql_command.str, event.general_thread_id, status, query,
-        user, host, external_user, ip, db, tags, stats.trx_id,
+        user, host, external_user, ip, db, tags, stages, stats.trx_id,
         stats.lock_blocker_trx_id, stats.lock_wait_us, stats.exec_time_us,
         stats.cpu_time_us, stats.io_time_us, stats.lock_time_us);
   } else {
@@ -956,6 +973,11 @@ extern "C" unsigned long long thd_get_innodb_trx_id(THD *thd);
 extern "C" unsigned long long thd_get_innodb_lock_blocker(THD *thd);
 extern "C" unsigned long long thd_get_innodb_lock_wait_us(THD *thd);
 extern "C" void thd_reset_innodb_lock_blocker(THD *thd);
+extern "C" void audit_log_set_stage_collection(bool enabled);
+extern "C" void thd_reset_audit_stages(THD *thd);
+extern "C" unsigned int thd_collect_audit_stages(THD *thd, const char **names,
+                                                 unsigned long long *us,
+                                                 unsigned int max);
 
 /*
  Struct to store various THD specific data
@@ -989,6 +1011,13 @@ struct audit_log_thd_local {
   /* Immediate blocker of the current statement, captured before the commit. */
   unsigned long long pending_blocker_trx_id;
   unsigned long long pending_lock_wait_us;
+
+  /* Stage timings of the statement, collected on QUERY_STATUS_END. */
+  const char *pending_stage_names[AUDIT_LOG_STAGE_SLOTS];
+  unsigned long long pending_stage_us[AUDIT_LOG_STAGE_SLOTS];
+  unsigned int pending_stage_count;
+  /* Rendered "stage=us;stage=us" string, built when the record is written. */
+  char stage_times[AUDIT_LOG_MAX_STAGE_TIMES_LEN];
 };
 
 /*
@@ -1013,6 +1042,10 @@ static int audit_log_plugin_init(MYSQL_PLUGIN plugin_info) {
   int count;
 
   plugin_ptr = plugin_info;
+
+  /* The value may come from the command line or my.cnf, in which case the
+     update callback is not necessarily invoked at startup. */
+  audit_log_set_stage_collection(audit_log_stage_times);
 
   count = array_elements(all_audit_log_memory);
   mysql_memory_register(AUDIT_LOG_PSI_CATEGORY, all_audit_log_memory, count);
@@ -1094,6 +1127,8 @@ validation_error:
 static int audit_log_plugin_deinit(void *arg MY_ATTRIBUTE((unused))) {
   char buf[1024];
   size_t len;
+
+  audit_log_set_stage_collection(false);
 
   if (audit_log_audit_record(buf, sizeof(buf), "NoAudit", time(nullptr), &len))
     audit_log_write(buf, len);
@@ -1210,6 +1245,59 @@ static void audit_log_query_timing_start(audit_log_thd_local *local) {
   Turn the start markers into the metrics written to the log. Called on
   MYSQL_AUDIT_GENERAL_STATUS, i.e. after the statement finished.
 */
+/*
+  Turn the collected stage timings into the compact string written to the log.
+  Only the slowest audit_log_stage_times_count stages are kept, longest first.
+*/
+static void audit_log_render_stage_times(audit_log_thd_local *local) {
+  struct entry {
+    const char *name;
+    unsigned long long us;
+  };
+  entry top[AUDIT_LOG_STAGE_SLOTS];
+  unsigned int n = local->pending_stage_count;
+  unsigned int limit, i, j;
+  size_t used = 0;
+
+  local->stage_times[0] = 0;
+
+  if (!audit_log_stage_times || n == 0) return;
+
+  if (n > AUDIT_LOG_STAGE_SLOTS) n = AUDIT_LOG_STAGE_SLOTS;
+
+  for (i = 0; i < n; ++i) {
+    top[i].name = local->pending_stage_names[i];
+    top[i].us = local->pending_stage_us[i];
+  }
+
+  /* Insertion sort, slowest first; the array is tiny. */
+  for (i = 1; i < n; ++i) {
+    entry key = top[i];
+
+    j = i;
+    while (j > 0 && top[j - 1].us < key.us) {
+      top[j] = top[j - 1];
+      --j;
+    }
+    top[j] = key;
+  }
+
+  limit = static_cast<unsigned int>(audit_log_stage_times_count);
+  if (limit > n) limit = n;
+
+  for (i = 0; i < limit; ++i) {
+    int written = snprintf(local->stage_times + used,
+                           sizeof(local->stage_times) - used, "%s%s=%llu",
+                           used > 0 ? ";" : "", top[i].name, top[i].us);
+
+    if (written < 0 || static_cast<size_t>(written) >=
+                           sizeof(local->stage_times) - used)
+      break;
+
+    used += static_cast<size_t>(written);
+  }
+}
+
 static void audit_log_query_timing_finish(MYSQL_THD thd,
                                           audit_log_thd_local *local) {
   audit_log_query_stats *stats = &local->stats;
@@ -1259,6 +1347,8 @@ static void audit_log_query_timing_finish(MYSQL_THD thd,
 
   stats->lock_blocker_trx_id = local->pending_blocker_trx_id;
   stats->lock_wait_us = local->pending_lock_wait_us;
+
+  audit_log_render_stage_times(local);
 
   /*
     Optionally hide short waits. Only the blocker fields are filtered: the
@@ -1461,7 +1551,9 @@ static bool audit_log_update_thd_local(MYSQL_THD thd,
     if (event_query->event_subclass == MYSQL_AUDIT_QUERY_START ||
         event_query->event_subclass == MYSQL_AUDIT_QUERY_NESTED_START) {
       thd_reset_innodb_lock_blocker(static_cast<THD *>(thd));
+      thd_reset_audit_stages(static_cast<THD *>(thd));
       local->pending_blocker_trx_id = 0;
+      local->pending_stage_count = 0;
     } else if (event_query->event_subclass == MYSQL_AUDIT_QUERY_STATUS_END ||
                event_query->event_subclass ==
                    MYSQL_AUDIT_QUERY_NESTED_STATUS_END) {
@@ -1478,6 +1570,10 @@ static bool audit_log_update_thd_local(MYSQL_THD thd,
           thd_get_innodb_lock_blocker(static_cast<THD *>(thd));
       local->pending_lock_wait_us =
           thd_get_innodb_lock_wait_us(static_cast<THD *>(thd));
+
+      local->pending_stage_count = thd_collect_audit_stages(
+          static_cast<THD *>(thd), local->pending_stage_names,
+          local->pending_stage_us, AUDIT_LOG_STAGE_SLOTS);
     }
   }
   return true;
@@ -1515,14 +1611,14 @@ static int audit_log_notify(MYSQL_THD thd, mysql_event_class_t event_class,
         log_rec = audit_log_general_record(
             log_rec, buflen, event_general->general_command.str,
             event_general->general_time, event_general->general_error_code,
-            *event_general, local->db, local->stats, &len);
+            *event_general, local->db, local->stats, local->stage_times, &len);
         if (len > buflen) {
           buflen = len + 1024;
           log_rec = audit_log_general_record(
               get_record_buffer(thd, buflen), buflen,
               event_general->general_command.str, event_general->general_time,
               event_general->general_error_code, *event_general, local->db,
-              local->stats, &len);
+              local->stats, local->stage_times, &len);
           DBUG_ASSERT(log_rec);
         }
         if (log_rec) audit_log_write(log_rec, len);
@@ -1674,6 +1770,28 @@ static void audit_log_flush_update(MYSQL_THD thd MY_ATTRIBUTE((unused)),
 static MYSQL_SYSVAR_BOOL(flush, audit_log_flush, PLUGIN_VAR_OPCMDARG,
                          "Flush the log file.", nullptr, audit_log_flush_update,
                          false);
+
+static void audit_log_stage_times_update(MYSQL_THD thd MY_ATTRIBUTE((unused)),
+                                         SYS_VAR *var MY_ATTRIBUTE((unused)),
+                                         void *var_ptr MY_ATTRIBUTE((unused)),
+                                         const void *save) {
+  const bool new_val = *(const char *)save;
+
+  audit_log_stage_times = new_val;
+  audit_log_set_stage_collection(new_val);
+}
+
+static MYSQL_SYSVAR_BOOL(stage_times, audit_log_stage_times,
+                         PLUGIN_VAR_RQCMDARG,
+                         "Collect per-statement stage timings and report the "
+                         "slowest ones in the stage_times field.",
+                         nullptr, audit_log_stage_times_update, false);
+
+static MYSQL_SYSVAR_ULONG(stage_times_count, audit_log_stage_times_count,
+                          PLUGIN_VAR_RQCMDARG,
+                          "How many of the slowest stages to report when "
+                          "audit_log_stage_times is on.",
+                          nullptr, nullptr, 5, 1, AUDIT_LOG_STAGE_SLOTS, 1);
 
 static MYSQL_SYSVAR_DOUBLE(
     lock_wait_threshold_sec, audit_log_lock_wait_threshold_sec,
@@ -1990,6 +2108,8 @@ static SYS_VAR *audit_log_system_variables[] = {MYSQL_SYSVAR(file),
                                                 MYSQL_SYSVAR(rotations),
                                                 MYSQL_SYSVAR(flush),
                                                 MYSQL_SYSVAR(lock_wait_threshold_sec),
+                                                MYSQL_SYSVAR(stage_times),
+                                                MYSQL_SYSVAR(stage_times_count),
                                                 MYSQL_SYSVAR(handler),
                                                 MYSQL_SYSVAR(syslog_ident),
                                                 MYSQL_SYSVAR(syslog_priority),
