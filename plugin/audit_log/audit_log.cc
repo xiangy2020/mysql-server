@@ -86,6 +86,8 @@ struct audit_log_query_stats {
   unsigned long long rows_read;
   unsigned long long rows_changed;
   unsigned long long bytes_sent;
+  /* Time the statement spent blocked writing those bytes to the client. */
+  unsigned long long net_write_us;
   /* Page reads that reached the file system, and how long they took. */
   unsigned long long disk_reads;
   unsigned long long disk_read_us;
@@ -719,6 +721,7 @@ static char *audit_log_general_record(char *buf, size_t buflen,
       "\"stage_times\":\"%s\","
       "\"rows_sent\":%llu,"
       "\"bytes_sent\":%llu,"
+      "\"net_write_us\":%llu,"
       "\"innodb_rows_read\":%llu,"
       "\"innodb_rows_changed\":%llu,"
       "\"innodb_disk_reads\":%llu,"
@@ -821,6 +824,7 @@ static char *audit_log_general_record(char *buf, size_t buflen,
                      20 +  /* query_hash literal */
                      3 * 20 + /* row counters */
                      20 +  /* bytes_sent */
+                     20 +  /* net_write_us */
                      2 * 20 + /* physical read counters */
                      20 +  /* commit_us */
                      5 * 20 + /* timings */
@@ -838,7 +842,8 @@ static char *audit_log_general_record(char *buf, size_t buflen,
         event.general_sql_command.str, event.general_thread_id, status, query,
         dig, dig_text, query_hash, user, host, external_user, ip, db, tags,
         stages,
-        stats.rows_sent, stats.bytes_sent, stats.rows_read, stats.rows_changed,
+        stats.rows_sent, stats.bytes_sent, stats.net_write_us, stats.rows_read,
+        stats.rows_changed,
         stats.disk_reads, stats.disk_read_us, stats.trx_id,
         stats.lock_blocker_trx_id, stats.lock_wait_us, stats.exec_time_us,
         stats.cpu_time_us, stats.io_time_us, stats.lock_time_us,
@@ -1083,6 +1088,8 @@ extern "C" void thd_collect_audit_stmt_stats(
     THD *thd, unsigned long long *rows_read, unsigned long long *rows_changed,
     unsigned long long *rows_sent);
 extern "C" unsigned long long thd_collect_audit_bytes_sent(THD *thd);
+extern "C" void thd_reset_audit_net_write(THD *thd);
+extern "C" unsigned long long thd_collect_audit_net_write(THD *thd);
 extern "C" void thd_reset_innodb_disk_io(THD *thd);
 extern "C" void thd_collect_innodb_disk_io(THD *thd,
                                            unsigned long long *reads,
@@ -1495,8 +1502,10 @@ static void audit_log_query_timing_finish(MYSQL_THD thd,
     is still sitting in the net buffer at that point and gets flushed only
     after the server is done executing.
   */
-  if (thd != nullptr)
+  if (thd != nullptr) {
     stats->bytes_sent = thd_collect_audit_bytes_sent(static_cast<THD *>(thd));
+    stats->net_write_us = thd_collect_audit_net_write(static_cast<THD *>(thd));
+  }
 
   audit_log_render_stage_times(local);
 
@@ -1702,6 +1711,7 @@ static bool audit_log_update_thd_local(MYSQL_THD thd,
         event_query->event_subclass == MYSQL_AUDIT_QUERY_NESTED_START) {
       thd_reset_innodb_lock_blocker(static_cast<THD *>(thd));
       thd_reset_innodb_disk_io(static_cast<THD *>(thd));
+      thd_reset_audit_net_write(static_cast<THD *>(thd));
       thd_reset_audit_stages(static_cast<THD *>(thd));
       thd_reset_audit_stmt_stats(static_cast<THD *>(thd));
       local->pending_blocker_trx_id = 0;
