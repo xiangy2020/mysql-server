@@ -1270,6 +1270,26 @@ class THD : public MDL_context_owner,
 
   void set_catalog(const LEX_CSTRING &catalog) { m_catalog = catalog; }
 
+  /**
+    Per-statement stage timings, filled by enter_stage() when the audit log
+    asked for them (audit_log_set_stage_collection()). Time between entering
+    one stage and entering the next is accounted to the first one. Names are
+    the PSI stage names, which are static strings, so storing the pointer is
+    safe. Aggregated by name; the array is a fixed size because a statement
+    goes through a bounded number of distinct stages (about a dozen for a
+    simple SELECT).
+  */
+  struct st_audit_stage_time {
+    const char *name;
+    unsigned long long us;
+  };
+  static const unsigned int AUDIT_STAGE_SLOTS = 16;
+
+  st_audit_stage_time m_audit_stages[AUDIT_STAGE_SLOTS];
+  unsigned int m_audit_stage_count;
+  const char *m_audit_stage_current;
+  unsigned long long m_audit_stage_start_ns;
+
  private:
   unsigned int m_current_stage_key;
 

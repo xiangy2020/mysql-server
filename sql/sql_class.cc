@@ -304,6 +304,103 @@ THD::Attachable_trx_rw::Attachable_trx_rw(THD *thd)
   thd->get_transaction()->xid_state()->set_state(XID_STATE::XA_NOTR);
 }
 
+/*
+  Audit log support: per-statement stage timings.
+
+  enter_stage() is the single point where the server switches stage. When the
+  audit plugin asks for stage timings, the time spent between two transitions
+  is accounted to the stage that was left. Collection is off by default and
+  costs one clock read plus a linear scan over at most AUDIT_STAGE_SLOTS
+  entries per transition (about a dozen transitions for a simple statement).
+*/
+static bool audit_stage_collection_enabled = false;
+
+static unsigned long long audit_stage_now_ns() {
+#ifdef HAVE_CLOCK_GETTIME
+  struct timespec ts;
+
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+    return static_cast<unsigned long long>(ts.tv_sec) * 1000000000ULL +
+           static_cast<unsigned long long>(ts.tv_nsec);
+#endif
+  return 0;
+}
+
+/* Close the stage that is currently open and account its time. */
+static void audit_stage_account(THD *thd, unsigned long long now_ns) {
+  const char *stage = thd->m_audit_stage_current;
+  unsigned long long us;
+  unsigned int i;
+
+  if (stage == nullptr || now_ns <= thd->m_audit_stage_start_ns) return;
+
+  us = (now_ns - thd->m_audit_stage_start_ns) / 1000;
+
+  for (i = 0; i < thd->m_audit_stage_count; ++i) {
+    if (thd->m_audit_stages[i].name == stage) {
+      thd->m_audit_stages[i].us += us;
+      return;
+    }
+  }
+
+  /* A statement goes through a bounded number of stages; drop the excess. */
+  if (thd->m_audit_stage_count >= THD::AUDIT_STAGE_SLOTS) return;
+
+  thd->m_audit_stages[thd->m_audit_stage_count].name = stage;
+  thd->m_audit_stages[thd->m_audit_stage_count].us = us;
+  ++thd->m_audit_stage_count;
+}
+
+/** Turn stage timing collection on or off, called by the audit plugin when
+audit_log_stage_times changes.
+
+@param[in]  enabled  whether the audit log wants stage timings */
+extern "C" void audit_log_set_stage_collection(bool enabled) {
+  audit_stage_collection_enabled = enabled;
+}
+
+/** Reset the stage timings of a thread, called by the audit plugin when a new
+statement starts.
+
+@param[in]  thd  MySQL thread handler, may be nullptr. */
+extern "C" void thd_reset_audit_stages(THD *thd) {
+  if (thd == nullptr) return;
+
+  thd->m_audit_stage_count = 0;
+  thd->m_audit_stage_current = nullptr;
+  thd->m_audit_stage_start_ns = audit_stage_now_ns();
+}
+
+/** Hand the stage timings of the current statement to the caller.
+
+Closes the stage that is still open, so calling this must happen when the
+statement is over.
+
+@param[in]  thd    MySQL thread handler, may be nullptr.
+@param[out] names  array of stage name pointers, filled with at most max items
+@param[out] us     array of accumulated microseconds, same order as names
+@param[in]  max    capacity of names and us
+@return number of entries written, 0 when the statement had no stages. */
+extern "C" unsigned int thd_collect_audit_stages(THD *thd, const char **names,
+                                                 unsigned long long *us,
+                                                 unsigned int max) {
+  unsigned int i, n;
+
+  if (thd == nullptr || names == nullptr || us == nullptr || max == 0) return 0;
+
+  audit_stage_account(thd, audit_stage_now_ns());
+  thd->m_audit_stage_current = nullptr;
+
+  n = thd->m_audit_stage_count < max ? thd->m_audit_stage_count : max;
+
+  for (i = 0; i < n; ++i) {
+    names[i] = thd->m_audit_stages[i].name;
+    us[i] = thd->m_audit_stages[i].us;
+  }
+
+  return n;
+}
+
 void THD::enter_stage(const PSI_stage_info *new_stage,
                       PSI_stage_info *old_stage,
                       const char *calling_func MY_ATTRIBUTE((unused)),
@@ -312,6 +409,14 @@ void THD::enter_stage(const PSI_stage_info *new_stage,
   DBUG_PRINT("THD::enter_stage",
              ("'%s' %s:%d", new_stage ? new_stage->m_name : "", calling_file,
               calling_line));
+
+  if (audit_stage_collection_enabled) {
+    const unsigned long long now = audit_stage_now_ns();
+
+    audit_stage_account(this, now);
+    m_audit_stage_current = new_stage != nullptr ? new_stage->m_name : nullptr;
+    m_audit_stage_start_ns = now;
+  }
 
   if (old_stage != nullptr) {
     old_stage->m_key = m_current_stage_key;
@@ -383,6 +488,9 @@ THD::THD(bool enable_plugins)
       protocol_text(new Protocol_text),
       protocol_binary(new Protocol_binary),
       query_plan(this),
+      m_audit_stage_count(0),
+      m_audit_stage_current(nullptr),
+      m_audit_stage_start_ns(0),
       m_current_stage_key(0),
       current_mutex(nullptr),
       current_cond(nullptr),
