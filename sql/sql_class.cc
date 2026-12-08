@@ -351,6 +351,61 @@ static void audit_stage_account(THD *thd, unsigned long long now_ns) {
   ++thd->m_audit_stage_count;
 }
 
+/* Handler level row counters, summed up for the audit log. */
+static unsigned long long audit_rows_read(const System_status_var &sv) {
+  return sv.ha_read_first_count + sv.ha_read_last_count +
+         sv.ha_read_key_count + sv.ha_read_next_count +
+         sv.ha_read_prev_count + sv.ha_read_rnd_count +
+         sv.ha_read_rnd_next_count + sv.ha_multi_range_read_init_count;
+}
+
+static unsigned long long audit_rows_changed(const System_status_var &sv) {
+  return sv.ha_write_count + sv.ha_update_count + sv.ha_delete_count;
+}
+
+/** Remember the handler row counters at the start of a statement.
+
+@param[in]  thd  MySQL thread handler, may be nullptr. */
+extern "C" void thd_reset_audit_rows(THD *thd) {
+  if (thd == nullptr) return;
+
+  thd->m_audit_rows_read_start = audit_rows_read(thd->status_var);
+  thd->m_audit_rows_changed_start = audit_rows_changed(thd->status_var);
+}
+
+/** Report how many rows the statement read and changed at handler level.
+
+These are logical row operations, not physical IO: an index scan that touches
+the same page many times counts each row.
+
+@param[in]  thd             MySQL thread handler, may be nullptr.
+@param[out] rows_read       rows read, 0 when nullptr
+@param[out] rows_changed    rows inserted, updated or deleted, 0 when nullptr
+@param[out] rows_sent       rows sent to the client, 0 when nullptr */
+extern "C" void thd_collect_audit_rows(THD *thd, unsigned long long *rows_read,
+                                       unsigned long long *rows_changed,
+                                       unsigned long long *rows_sent) {
+  unsigned long long read_now, changed_now;
+
+  if (thd == nullptr) return;
+
+  read_now = audit_rows_read(thd->status_var);
+  changed_now = audit_rows_changed(thd->status_var);
+
+  if (rows_sent != nullptr)
+    *rows_sent = static_cast<unsigned long long>(thd->get_sent_row_count());
+
+  if (rows_read != nullptr)
+    *rows_read = read_now >= thd->m_audit_rows_read_start
+                     ? read_now - thd->m_audit_rows_read_start
+                     : 0;
+
+  if (rows_changed != nullptr)
+    *rows_changed = changed_now >= thd->m_audit_rows_changed_start
+                        ? changed_now - thd->m_audit_rows_changed_start
+                        : 0;
+}
+
 /** Turn stage timing collection on or off, called by the audit plugin when
 audit_log_stage_times changes.
 
@@ -491,6 +546,8 @@ THD::THD(bool enable_plugins)
       m_audit_stage_count(0),
       m_audit_stage_current(nullptr),
       m_audit_stage_start_ns(0),
+      m_audit_rows_read_start(0),
+      m_audit_rows_changed_start(0),
       m_current_stage_key(0),
       current_mutex(nullptr),
       current_cond(nullptr),

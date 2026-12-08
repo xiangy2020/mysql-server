@@ -1290,6 +1290,14 @@ class THD : public MDL_context_owner,
   const char *m_audit_stage_current;
   unsigned long long m_audit_stage_start_ns;
 
+  /**
+    Handler row counters at the start of the current statement, so that the
+    audit plugin can report how many rows the statement touched. See
+    thd_reset_audit_rows() and thd_collect_audit_rows().
+  */
+  unsigned long long m_audit_rows_read_start;
+  unsigned long long m_audit_rows_changed_start;
+
  private:
   unsigned int m_current_stage_key;
 
