@@ -77,6 +77,10 @@ struct audit_log_query_stats {
   that wait took. Both are zeroed when below lock_wait_threshold_sec. */
   unsigned long long lock_blocker_trx_id;
   unsigned long long lock_wait_us;
+  /* Rows the statement sent to the client, and rows it read / changed. */
+  unsigned long long rows_sent;
+  unsigned long long rows_read;
+  unsigned long long rows_changed;
   unsigned long long exec_time_us;
   unsigned long long cpu_time_us;
   unsigned long long io_time_us;
@@ -658,6 +662,9 @@ static char *audit_log_general_record(char *buf, size_t buflen,
       "\"db\":\"%s\","
       "\"business_tags\":\"%s\","
       "\"stage_times\":\"%s\","
+      "\"rows_sent\":%llu,"
+      "\"innodb_rows_read\":%llu,"
+      "\"innodb_rows_changed\":%llu,"
       "\"trx_id\":%llu,"
       "\"lock_blocker_trx_id\":%llu,"
       "\"lock_wait_us\":%llu,"
@@ -731,6 +738,7 @@ static char *audit_log_general_record(char *buf, size_t buflen,
                      20 +  /* lock_wait_us */
                      20 +  /* business_tags literal */
                      20 +  /* stage_times literal */
+                     3 * 20 + /* row counters */
                      5 * 20 + /* timings */
                      MAX_RECORD_ID_SIZE + MAX_TIMESTAMP_SIZE;
   if (buflen_estimated > buflen) {
@@ -744,7 +752,8 @@ static char *audit_log_general_record(char *buf, size_t buflen,
         make_record_id(id_str, sizeof(id_str)),
         make_timestamp(timestamp, sizeof(timestamp), t),
         event.general_sql_command.str, event.general_thread_id, status, query,
-        user, host, external_user, ip, db, tags, stages, stats.trx_id,
+        user, host, external_user, ip, db, tags, stages, stats.rows_sent,
+        stats.rows_read, stats.rows_changed, stats.trx_id,
         stats.lock_blocker_trx_id, stats.lock_wait_us, stats.exec_time_us,
         stats.cpu_time_us, stats.io_time_us, stats.lock_time_us);
   } else {
@@ -978,6 +987,10 @@ extern "C" void thd_reset_audit_stages(THD *thd);
 extern "C" unsigned int thd_collect_audit_stages(THD *thd, const char **names,
                                                  unsigned long long *us,
                                                  unsigned int max);
+extern "C" void thd_reset_audit_rows(THD *thd);
+extern "C" void thd_collect_audit_rows(THD *thd, unsigned long long *rows_read,
+                                       unsigned long long *rows_changed,
+                                       unsigned long long *rows_sent);
 
 /*
  Struct to store various THD specific data
@@ -1018,6 +1031,11 @@ struct audit_log_thd_local {
   unsigned int pending_stage_count;
   /* Rendered "stage=us;stage=us" string, built when the record is written. */
   char stage_times[AUDIT_LOG_MAX_STAGE_TIMES_LEN];
+
+  /* Handler row counters of the statement, collected on QUERY_STATUS_END. */
+  unsigned long long pending_rows_read;
+  unsigned long long pending_rows_changed;
+  unsigned long long pending_rows_sent;
 };
 
 /*
@@ -1348,6 +1366,10 @@ static void audit_log_query_timing_finish(MYSQL_THD thd,
   stats->lock_blocker_trx_id = local->pending_blocker_trx_id;
   stats->lock_wait_us = local->pending_lock_wait_us;
 
+  stats->rows_sent = local->pending_rows_sent;
+  stats->rows_read = local->pending_rows_read;
+  stats->rows_changed = local->pending_rows_changed;
+
   audit_log_render_stage_times(local);
 
   /*
@@ -1552,8 +1574,12 @@ static bool audit_log_update_thd_local(MYSQL_THD thd,
         event_query->event_subclass == MYSQL_AUDIT_QUERY_NESTED_START) {
       thd_reset_innodb_lock_blocker(static_cast<THD *>(thd));
       thd_reset_audit_stages(static_cast<THD *>(thd));
+      thd_reset_audit_rows(static_cast<THD *>(thd));
       local->pending_blocker_trx_id = 0;
       local->pending_stage_count = 0;
+      local->pending_rows_read = 0;
+      local->pending_rows_changed = 0;
+      local->pending_rows_sent = 0;
     } else if (event_query->event_subclass == MYSQL_AUDIT_QUERY_STATUS_END ||
                event_query->event_subclass ==
                    MYSQL_AUDIT_QUERY_NESTED_STATUS_END) {
@@ -1574,6 +1600,10 @@ static bool audit_log_update_thd_local(MYSQL_THD thd,
       local->pending_stage_count = thd_collect_audit_stages(
           static_cast<THD *>(thd), local->pending_stage_names,
           local->pending_stage_us, AUDIT_LOG_STAGE_SLOTS);
+
+      thd_collect_audit_rows(static_cast<THD *>(thd), &local->pending_rows_read,
+                             &local->pending_rows_changed,
+                             &local->pending_rows_sent);
     }
   }
   return true;
