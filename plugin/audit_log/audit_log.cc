@@ -86,6 +86,9 @@ struct audit_log_query_stats {
   unsigned long long rows_read;
   unsigned long long rows_changed;
   unsigned long long bytes_sent;
+  /* Page reads that reached the file system, and how long they took. */
+  unsigned long long disk_reads;
+  unsigned long long disk_read_us;
   /* Time between the end of execution and the record being written: the
      implicit commit of an autocommit statement plus the tail work. */
   unsigned long long commit_us;
@@ -114,6 +117,8 @@ static bool audit_log_flush = false;
 static double audit_log_lock_wait_threshold_sec = 0.0;
 /* Whether per-statement stage timings are collected and logged. */
 static bool audit_log_stage_times = false;
+/* Whether physical page reads are timed and logged. */
+static bool audit_log_innodb_disk_io = true;
 /* How many of the slowest stages to report. */
 static ulong audit_log_stage_times_count = 5;
 static ulong audit_log_format = audit_log_format_t::OLD;
@@ -716,6 +721,8 @@ static char *audit_log_general_record(char *buf, size_t buflen,
       "\"bytes_sent\":%llu,"
       "\"innodb_rows_read\":%llu,"
       "\"innodb_rows_changed\":%llu,"
+      "\"innodb_disk_reads\":%llu,"
+      "\"innodb_disk_read_us\":%llu,"
       "\"trx_id\":%llu,"
       "\"lock_blocker_trx_id\":%llu,"
       "\"lock_wait_us\":%llu,"
@@ -814,6 +821,7 @@ static char *audit_log_general_record(char *buf, size_t buflen,
                      20 +  /* query_hash literal */
                      3 * 20 + /* row counters */
                      20 +  /* bytes_sent */
+                     2 * 20 + /* physical read counters */
                      20 +  /* commit_us */
                      5 * 20 + /* timings */
                      MAX_RECORD_ID_SIZE + MAX_TIMESTAMP_SIZE;
@@ -831,7 +839,7 @@ static char *audit_log_general_record(char *buf, size_t buflen,
         dig, dig_text, query_hash, user, host, external_user, ip, db, tags,
         stages,
         stats.rows_sent, stats.bytes_sent, stats.rows_read, stats.rows_changed,
-        stats.trx_id,
+        stats.disk_reads, stats.disk_read_us, stats.trx_id,
         stats.lock_blocker_trx_id, stats.lock_wait_us, stats.exec_time_us,
         stats.cpu_time_us, stats.io_time_us, stats.lock_time_us,
         stats.commit_us);
@@ -1054,6 +1062,7 @@ struct query_stack {
 
   - thd_get_lock_time_us()  sql/sql_class.cc
   - thd_get_innodb_trx_id() storage/innobase/handler/ha_innodb.cc
+  - thd_collect_innodb_disk_io() storage/innobase/handler/ha_innodb.cc
 */
 class THD;
 extern "C" unsigned long long thd_get_lock_time_us(THD *thd);
@@ -1074,6 +1083,11 @@ extern "C" void thd_collect_audit_stmt_stats(
     THD *thd, unsigned long long *rows_read, unsigned long long *rows_changed,
     unsigned long long *rows_sent);
 extern "C" unsigned long long thd_collect_audit_bytes_sent(THD *thd);
+extern "C" void thd_reset_innodb_disk_io(THD *thd);
+extern "C" void thd_collect_innodb_disk_io(THD *thd,
+                                           unsigned long long *reads,
+                                           unsigned long long *read_us);
+extern "C" void innodb_set_audit_disk_io(bool enabled);
 
 /*
  Struct to store various THD specific data
@@ -1120,6 +1134,9 @@ struct audit_log_thd_local {
   unsigned long long pending_rows_changed;
   unsigned long long pending_rows_sent;
   unsigned long long pending_bytes_sent;
+  /* Physical page reads of the statement, same collection point. */
+  unsigned long long pending_disk_reads;
+  unsigned long long pending_disk_read_us;
   /* CLOCK_MONOTONIC when MYSQL_AUDIT_QUERY_STATUS_END was seen. */
   unsigned long long query_end_ns;
 
@@ -1151,9 +1168,10 @@ static int audit_log_plugin_init(MYSQL_PLUGIN plugin_info) {
 
   plugin_ptr = plugin_info;
 
-  /* The value may come from the command line or my.cnf, in which case the
-     update callback is not necessarily invoked at startup. */
+  /* The values may come from the command line or my.cnf, in which case the
+     update callbacks are not necessarily invoked at startup. */
   audit_log_set_stage_collection(audit_log_stage_times);
+  innodb_set_audit_disk_io(audit_log_innodb_disk_io);
 
   count = array_elements(all_audit_log_memory);
   mysql_memory_register(AUDIT_LOG_PSI_CATEGORY, all_audit_log_memory, count);
@@ -1470,6 +1488,8 @@ static void audit_log_query_timing_finish(MYSQL_THD thd,
   stats->rows_sent = local->pending_rows_sent;
   stats->rows_read = local->pending_rows_read;
   stats->rows_changed = local->pending_rows_changed;
+  stats->disk_reads = local->pending_disk_reads;
+  stats->disk_read_us = local->pending_disk_read_us;
   /*
     Read bytes sent here rather than when execution ended: a small result set
     is still sitting in the net buffer at that point and gets flushed only
@@ -1681,9 +1701,12 @@ static bool audit_log_update_thd_local(MYSQL_THD thd,
     if (event_query->event_subclass == MYSQL_AUDIT_QUERY_START ||
         event_query->event_subclass == MYSQL_AUDIT_QUERY_NESTED_START) {
       thd_reset_innodb_lock_blocker(static_cast<THD *>(thd));
+      thd_reset_innodb_disk_io(static_cast<THD *>(thd));
       thd_reset_audit_stages(static_cast<THD *>(thd));
       thd_reset_audit_stmt_stats(static_cast<THD *>(thd));
       local->pending_blocker_trx_id = 0;
+      local->pending_disk_reads = 0;
+      local->pending_disk_read_us = 0;
       local->pending_stage_count = 0;
       local->pending_rows_read = 0;
       local->pending_rows_changed = 0;
@@ -1716,6 +1739,10 @@ static bool audit_log_update_thd_local(MYSQL_THD thd,
       thd_collect_audit_stmt_stats(
           static_cast<THD *>(thd), &local->pending_rows_read,
           &local->pending_rows_changed, &local->pending_rows_sent);
+
+      thd_collect_innodb_disk_io(static_cast<THD *>(thd),
+                                 &local->pending_disk_reads,
+                                 &local->pending_disk_read_us);
 
       /* Execution is over; what happens between here and the record being
          written is the implicit commit and the tail of the statement. */
@@ -1939,6 +1966,23 @@ static MYSQL_SYSVAR_BOOL(stage_times, audit_log_stage_times,
                          "Collect per-statement stage timings and report the "
                          "slowest ones in the stage_times field.",
                          nullptr, audit_log_stage_times_update, false);
+
+static void audit_log_innodb_disk_io_update(
+    MYSQL_THD thd MY_ATTRIBUTE((unused)),
+    SYS_VAR *var MY_ATTRIBUTE((unused)),
+    void *var_ptr MY_ATTRIBUTE((unused)), const void *save) {
+  const bool new_val = *(const char *)save;
+
+  audit_log_innodb_disk_io = new_val;
+  innodb_set_audit_disk_io(new_val);
+}
+
+static MYSQL_SYSVAR_BOOL(
+    innodb_disk_io, audit_log_innodb_disk_io, PLUGIN_VAR_RQCMDARG,
+    "Time the physical page reads of each statement and report them in "
+    "innodb_disk_reads and innodb_disk_read_us. Pages served from the buffer "
+    "pool are not counted.",
+    nullptr, audit_log_innodb_disk_io_update, true);
 
 static MYSQL_SYSVAR_ULONG(stage_times_count, audit_log_stage_times_count,
                           PLUGIN_VAR_RQCMDARG,
@@ -2263,6 +2307,7 @@ static SYS_VAR *audit_log_system_variables[] = {MYSQL_SYSVAR(file),
                                                 MYSQL_SYSVAR(lock_wait_threshold_sec),
                                                 MYSQL_SYSVAR(stage_times),
                                                 MYSQL_SYSVAR(stage_times_count),
+                                                MYSQL_SYSVAR(innodb_disk_io),
                                                 MYSQL_SYSVAR(handler),
                                                 MYSQL_SYSVAR(syslog_ident),
                                                 MYSQL_SYSVAR(syslog_priority),
