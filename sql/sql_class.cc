@@ -364,28 +364,30 @@ static unsigned long long audit_rows_changed(const System_status_var &sv) {
   return sv.ha_write_count + sv.ha_update_count + sv.ha_delete_count;
 }
 
-/** Remember the handler row counters at the start of a statement.
+/** Remember the statement counters at the start of a statement.
 
 @param[in]  thd  MySQL thread handler, may be nullptr. */
-extern "C" void thd_reset_audit_rows(THD *thd) {
+extern "C" void thd_reset_audit_stmt_stats(THD *thd) {
   if (thd == nullptr) return;
 
   thd->m_audit_rows_read_start = audit_rows_read(thd->status_var);
   thd->m_audit_rows_changed_start = audit_rows_changed(thd->status_var);
+  thd->m_audit_bytes_sent_start = thd->status_var.bytes_sent;
 }
 
-/** Report how many rows the statement read and changed at handler level.
+/** Report what the statement did, from the counters snapshotted at its start.
 
-These are logical row operations, not physical IO: an index scan that touches
-the same page many times counts each row.
+The row counts are logical row operations, not physical IO: an index scan that
+touches the same page many times counts each row. bytes_sent is what went out
+on the wire, so a large result set can be told apart from a slow network.
 
 @param[in]  thd             MySQL thread handler, may be nullptr.
 @param[out] rows_read       rows read, 0 when nullptr
 @param[out] rows_changed    rows inserted, updated or deleted, 0 when nullptr
 @param[out] rows_sent       rows sent to the client, 0 when nullptr */
-extern "C" void thd_collect_audit_rows(THD *thd, unsigned long long *rows_read,
-                                       unsigned long long *rows_changed,
-                                       unsigned long long *rows_sent) {
+extern "C" void thd_collect_audit_stmt_stats(
+    THD *thd, unsigned long long *rows_read, unsigned long long *rows_changed,
+    unsigned long long *rows_sent) {
   unsigned long long read_now, changed_now;
 
   if (thd == nullptr) return;
@@ -458,6 +460,25 @@ extern "C" bool thd_get_audit_digest(THD *thd, char *hash_out,
   }
 
   return false;
+}
+
+/** Bytes written to the client by the statement that is finishing.
+
+Must be read when the statement is over, not when it stops executing: for a
+small result set the data sits in the net buffer until the server flushes it
+after execution, so reading it earlier returns 0.
+
+@param[in]  thd  MySQL thread handler, may be nullptr.
+@return bytes sent since the statement started, 0 when unavailable. */
+extern "C" unsigned long long thd_collect_audit_bytes_sent(THD *thd) {
+  unsigned long long now;
+
+  if (thd == nullptr) return 0;
+
+  now = thd->status_var.bytes_sent;
+
+  return now >= thd->m_audit_bytes_sent_start ? now - thd->m_audit_bytes_sent_start
+                                              : 0;
 }
 
 /** Turn stage timing collection on or off, called by the audit plugin when
@@ -602,6 +623,7 @@ THD::THD(bool enable_plugins)
       m_audit_stage_start_ns(0),
       m_audit_rows_read_start(0),
       m_audit_rows_changed_start(0),
+      m_audit_bytes_sent_start(0),
       m_current_stage_key(0),
       current_mutex(nullptr),
       current_cond(nullptr),

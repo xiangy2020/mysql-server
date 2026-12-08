@@ -1297,6 +1297,7 @@ class THD : public MDL_context_owner,
   */
   unsigned long long m_audit_rows_read_start;
   unsigned long long m_audit_rows_changed_start;
+  unsigned long long m_audit_bytes_sent_start;
 
  private:
   unsigned int m_current_stage_key;
