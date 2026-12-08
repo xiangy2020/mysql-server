@@ -495,7 +495,8 @@ static char *audit_log_audit_record(char *buf, size_t buflen, const char *name,
   @return length of the normalized string (out is always NUL terminated).
 */
 static size_t audit_log_parse_business_tags(const char *query, size_t query_len,
-                                            char *out, size_t out_len) {
+                                            char *out, size_t out_len,
+                                            size_t *body_start) {
   const char *p, *end, *comment_end = nullptr, *body;
   static const char prefix[] = "audit:";
   const size_t prefix_len = sizeof(prefix) - 1;
@@ -504,6 +505,7 @@ static size_t audit_log_parse_business_tags(const char *query, size_t query_len,
   if (out == nullptr || out_len == 0) return 0;
 
   out[0] = 0;
+  if (body_start != nullptr) *body_start = 0;
   if (query == nullptr || query_len == 0) return 0;
 
   p = query;
@@ -530,6 +532,22 @@ static size_t audit_log_parse_business_tags(const char *query, size_t query_len,
     }
   }
   if (comment_end == nullptr) return 0;
+
+  /*
+    The statement itself starts after the tag comment, skipping the whitespace
+    that follows it. Tags must not influence the exact-statement hash, and
+    neither should the separator space, otherwise tagged and untagged
+    executions of the same statement would hash differently.
+  */
+  if (body_start != nullptr) {
+    const char *stmt = comment_end + 2;
+
+    while (stmt < end && (*stmt == ' ' || *stmt == '\t' || *stmt == '\n' ||
+                          *stmt == '\r'))
+      ++stmt;
+
+    *body_start = (size_t)(stmt - query);
+  }
 
   for (body = p; body < comment_end;) {
     const char *item_end = body, *eq;
@@ -582,6 +600,23 @@ static size_t audit_log_parse_business_tags(const char *query, size_t query_len,
   return written;
 }
 
+/*
+  FNV-1a over the statement text. Identifies the exact statement, literals
+  included, which the digest deliberately normalizes away. Rendered as 16 hex
+  characters.
+*/
+static unsigned long long audit_log_query_hash(const char *data, size_t len) {
+  unsigned long long hash = 14695981039346656037ULL;
+  size_t i;
+
+  for (i = 0; i < len; ++i) {
+    hash ^= static_cast<unsigned char>(data[i]);
+    hash *= 1099511628211ULL;
+  }
+
+  return hash;
+}
+
 static char *audit_log_general_record(char *buf, size_t buflen,
                                       const char *name, time_t t, int status,
                                       const mysql_event_general &event,
@@ -596,7 +631,8 @@ static char *audit_log_general_record(char *buf, size_t buflen,
   char *query, *user, *host, *external_user, *ip, *db, *tags, *stages, *dig,
       *dig_text;
   char tags_raw[AUDIT_LOG_MAX_TAGS_LEN];
-  size_t tags_len;
+  char query_hash[17];
+  size_t tags_len, body_start = 0;
   char *endptr = buf, *endbuf = buf + buflen;
   size_t full_outlen = 0, buflen_estimated;
   size_t query_length;
@@ -664,6 +700,7 @@ static char *audit_log_general_record(char *buf, size_t buflen,
       "\"sqltext\":\"%s\","
       "\"digest\":\"%s\","
       "\"digest_text\":\"%s\","
+      "\"query_hash\":\"%s\","
       "\"user\":\"%s\","
       "\"host\":\"%s\","
       "\"os_user\":\"%s\","
@@ -728,7 +765,19 @@ static char *audit_log_general_record(char *buf, size_t buflen,
 
   tags_len = audit_log_parse_business_tags(
       event.general_query.str, event.general_query.length, tags_raw,
-      sizeof(tags_raw));
+      sizeof(tags_raw), &body_start);
+
+  /*
+    Hash of the statement after the tag comment, so that two executions of the
+    same text with different business tags still group together.
+  */
+  if (event.general_query.str != nullptr &&
+      event.general_query.length > body_start)
+    snprintf(query_hash, sizeof(query_hash), "%016llx",
+             audit_log_query_hash(event.general_query.str + body_start,
+                                  event.general_query.length - body_start));
+  else
+    query_hash[0] = 0;
   tags = escape_string(tags_raw, tags_len, endptr, endbuf - endptr, &endptr,
                        &full_outlen);
 
@@ -756,6 +805,7 @@ static char *audit_log_general_record(char *buf, size_t buflen,
                      20 +  /* stage_times literal */
                      20 +  /* digest literal */
                      20 +  /* digest_text literal */
+                     20 +  /* query_hash literal */
                      3 * 20 + /* row counters */
                      5 * 20 + /* timings */
                      MAX_RECORD_ID_SIZE + MAX_TIMESTAMP_SIZE;
@@ -770,7 +820,8 @@ static char *audit_log_general_record(char *buf, size_t buflen,
         make_record_id(id_str, sizeof(id_str)),
         make_timestamp(timestamp, sizeof(timestamp), t),
         event.general_sql_command.str, event.general_thread_id, status, query,
-        dig, dig_text, user, host, external_user, ip, db, tags, stages,
+        dig, dig_text, query_hash, user, host, external_user, ip, db, tags,
+        stages,
         stats.rows_sent, stats.rows_read, stats.rows_changed, stats.trx_id,
         stats.lock_blocker_trx_id, stats.lock_wait_us, stats.exec_time_us,
         stats.cpu_time_us, stats.io_time_us, stats.lock_time_us);
