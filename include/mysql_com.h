@@ -909,6 +909,13 @@ typedef struct NET {
     to maintain the server internal instrumentation for the connection.
   */
   void *extension;
+  /**
+    Time the server spent blocked writing this connection's packets, in
+    microseconds. Reported per statement in the audit log, so that a slow
+    client or a congested network can be told apart from slow execution.
+    Not used by the client library.
+  */
+  unsigned long long audit_write_us;
 } NET;
 
 #define packet_error (~(unsigned long)0)

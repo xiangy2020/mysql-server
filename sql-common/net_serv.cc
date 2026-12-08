@@ -41,6 +41,7 @@
 #include <string.h>
 #include <sys/types.h>
 #include <algorithm>
+#include <chrono>
 
 #include <mysql/components/services/log_builtins.h>
 #include "my_byteorder.h"
@@ -161,6 +162,7 @@ bool my_net_init(NET *net, Vio *vio) {
   net->reading_or_writing = 0;
   net->where_b = net->remain_in_buf = 0;
   net->last_errno = 0;
+  net->audit_write_us = 0;
 #ifdef MYSQL_SERVER
   net->extension = nullptr;
 #else
@@ -987,6 +989,11 @@ static bool net_write_buff(NET *net, const uchar *packet, size_t len) {
 
 static bool net_write_raw_loop(NET *net, const uchar *buf, size_t count) {
   unsigned int retry_count = 0;
+#ifdef MYSQL_SERVER
+  /* Time the write for the audit log: a client that does not read its result
+  fast enough, or a congested network, blocks the thread here. */
+  const auto write_start = std::chrono::steady_clock::now();
+#endif
 
   while (count) {
     size_t sentcnt = vio_write(net->vio, buf, count);
@@ -1006,6 +1013,13 @@ static bool net_write_raw_loop(NET *net, const uchar *buf, size_t count) {
     thd_increment_bytes_sent(sentcnt);
 #endif
   }
+
+#ifdef MYSQL_SERVER
+  net->audit_write_us += static_cast<unsigned long long>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - write_start)
+          .count());
+#endif
 
   /* On failure, propagate the error code. */
   if (count) {

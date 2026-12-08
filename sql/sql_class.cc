@@ -481,6 +481,38 @@ extern "C" unsigned long long thd_collect_audit_bytes_sent(THD *thd) {
                                               : 0;
 }
 
+/** Clear the time the thread spent writing to the client, called by the audit
+plugin when a statement starts.
+
+@param[in]  thd  MySQL thread handler, may be nullptr. */
+extern "C" void thd_reset_audit_net_write(THD *thd) {
+  NET *net;
+
+  if (thd == nullptr || !thd->is_classic_protocol()) return;
+
+  net = thd->get_protocol_classic()->get_net();
+
+  if (net != nullptr) net->audit_write_us = 0;
+}
+
+/** Time the statement spent blocked writing to the client.
+
+Must be read at the same point as thd_collect_audit_bytes_sent(): the tail of
+the result set leaves the net buffer only after the server has finished
+executing the statement.
+
+@param[in]  thd  MySQL thread handler, may be nullptr.
+@return microseconds spent in write, 0 when unavailable. */
+extern "C" unsigned long long thd_collect_audit_net_write(THD *thd) {
+  NET *net;
+
+  if (thd == nullptr || !thd->is_classic_protocol()) return 0;
+
+  net = thd->get_protocol_classic()->get_net();
+
+  return net == nullptr ? 0 : net->audit_write_us;
+}
+
 /** Turn stage timing collection on or off, called by the audit plugin when
 audit_log_stage_times changes.
 
