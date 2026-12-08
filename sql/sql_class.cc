@@ -25,6 +25,7 @@
 #include "sql/sql_class.h"
 
 #include <assert.h>
+#include <string.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -404,6 +405,59 @@ extern "C" void thd_collect_audit_rows(THD *thd, unsigned long long *rows_read,
     *rows_changed = changed_now >= thd->m_audit_rows_changed_start
                         ? changed_now - thd->m_audit_rows_changed_start
                         : 0;
+}
+
+/** Hand the digest of the current statement to the caller.
+
+The digest is what identifies \"the same statement\": literals are replaced by
+'?', so SELECT ... WHERE id = 1 and ... WHERE id = 2 share a digest.
+
+@param[in]  thd           MySQL thread handler, may be nullptr.
+@param[out] hash_out      buffer for the hash as a lower case hex string,
+                          needs 2 * DIGEST_HASH_SIZE + 1 bytes, may be nullptr
+@param[in]  hash_out_len  size of hash_out
+@param[out] text_out      buffer for the normalized statement text, may be
+                          nullptr
+@param[in]  text_out_len  size of text_out
+@return false when a digest was produced, true when there is none. */
+extern "C" bool thd_get_audit_digest(THD *thd, char *hash_out,
+                                     size_t hash_out_len, char *text_out,
+                                     size_t text_out_len) {
+  static const char hex[] = "0123456789abcdef";
+  unsigned char hash[DIGEST_HASH_SIZE];
+  size_t i;
+
+  if (thd == nullptr || thd->m_digest == nullptr ||
+      thd->m_digest->is_empty())
+    return true;
+
+  compute_digest_hash(&thd->m_digest->m_digest_storage, hash);
+
+  if (hash_out != nullptr && hash_out_len > 2 * DIGEST_HASH_SIZE) {
+    for (i = 0; i < DIGEST_HASH_SIZE; ++i) {
+      hash_out[2 * i] = hex[hash[i] >> 4];
+      hash_out[2 * i + 1] = hex[hash[i] & 0x0f];
+    }
+    hash_out[2 * DIGEST_HASH_SIZE] = 0;
+  }
+
+  if (text_out != nullptr && text_out_len > 1) {
+    String digest_text(text_out, text_out_len - 1, system_charset_info);
+    const char *src;
+    size_t len;
+
+    compute_digest_text(&thd->m_digest->m_digest_storage, &digest_text);
+
+    /* String may have grown a buffer of its own, so copy instead of assuming
+       text_out was filled in place. */
+    src = digest_text.ptr();
+    len = digest_text.length();
+    if (len > text_out_len - 1) len = text_out_len - 1;
+    if (src != nullptr) memcpy(text_out, src, len);
+    text_out[len] = 0;
+  }
+
+  return false;
 }
 
 /** Turn stage timing collection on or off, called by the audit plugin when
